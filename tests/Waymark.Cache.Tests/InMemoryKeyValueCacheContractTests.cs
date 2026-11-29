@@ -38,6 +38,80 @@ public sealed class InMemoryKeyValueCacheContractTests
     }
 
     [Fact]
+    public async Task PutAsyncWithoutTtlClearsAnExistingDeadline()
+    {
+        var clock = new ManualTimeProvider();
+        var cache = CreateCache(clock);
+        await cache.PutAsync("key", [1], TimeSpan.FromSeconds(10), CancellationToken.None);
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        await cache.PutAsync("key", [2], CancellationToken.None);
+        clock.Advance(TimeSpan.FromSeconds(10));
+
+        var result = await cache.GetAsync("key", CancellationToken.None);
+        Assert.True(result.Found);
+        Assert.Equal([2], result.Value);
+    }
+
+    [Fact]
+    public async Task PutAsyncWithTtlCreatesANewDeadlineOnOverwrite()
+    {
+        var clock = new ManualTimeProvider();
+        var cache = CreateCache(clock);
+        await cache.PutAsync("key", [1], TimeSpan.FromSeconds(10), CancellationToken.None);
+        clock.Advance(TimeSpan.FromSeconds(5));
+        await cache.PutAsync("key", [2], TimeSpan.FromSeconds(10), CancellationToken.None);
+        clock.Advance(TimeSpan.FromSeconds(5));
+
+        Assert.Equal([2], (await cache.GetAsync("key", CancellationToken.None)).Value);
+
+        clock.Advance(TimeSpan.FromSeconds(5));
+        Assert.False((await cache.GetAsync("key", CancellationToken.None)).Found);
+    }
+
+    [Fact]
+    public async Task GetAsyncReturnsAValueUntilItsExactDeadline()
+    {
+        var clock = new ManualTimeProvider();
+        var cache = CreateCache(clock);
+        var ttl = TimeSpan.FromSeconds(10);
+        await cache.PutAsync("key", [1], ttl, CancellationToken.None);
+
+        clock.Advance(ttl - TimeSpan.FromTicks(1));
+        Assert.Equal([1], (await cache.GetAsync("key", CancellationToken.None)).Value);
+
+        clock.Advance(TimeSpan.FromTicks(1));
+        var result = await cache.GetAsync("key", CancellationToken.None);
+        Assert.False(result.Found);
+        Assert.Null(result.Value);
+    }
+
+    [Fact]
+    public async Task GetAsyncRemovesAnExpiredEntry()
+    {
+        var clock = new ManualTimeProvider();
+        var cache = CreateCache(clock);
+        await cache.PutAsync("key", [1], TimeSpan.FromSeconds(10), CancellationToken.None);
+        clock.Advance(TimeSpan.FromSeconds(11));
+
+        Assert.False((await cache.GetAsync("key", CancellationToken.None)).Found);
+        Assert.False(await cache.DeleteAsync("key", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DeleteAsyncPreventsAnExpiredValueFromReappearing()
+    {
+        var clock = new ManualTimeProvider();
+        var cache = CreateCache(clock);
+        await cache.PutAsync("key", [1], TimeSpan.FromSeconds(10), CancellationToken.None);
+
+        Assert.True(await cache.DeleteAsync("key", CancellationToken.None));
+        clock.Advance(TimeSpan.FromSeconds(11));
+
+        Assert.False((await cache.GetAsync("key", CancellationToken.None)).Found);
+    }
+
+    [Fact]
     public async Task DeleteAsyncReportsWhetherTheValueExisted()
     {
         var cache = CreateCache();
@@ -96,6 +170,24 @@ public sealed class InMemoryKeyValueCacheContractTests
             () => cache.PutAsync("key", null!, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(-1)]
+    public async Task PutAsyncRejectsNonPositiveTtl(long ticks)
+    {
+        var cache = CreateCache();
+        var exception = await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => cache.PutAsync("key", [1], TimeSpan.FromTicks(ticks), CancellationToken.None));
+
+        Assert.Equal("ttl", exception.ParamName);
+    }
+
+    [Fact]
+    public async Task InMemoryKeyValueCacheRejectsNullTimeProvider()
+    {
+        Assert.Throws<ArgumentNullException>(() => new InMemoryKeyValueCache(null!));
+    }
+
     [Fact]
     public async Task DeleteAsyncRejectsInvalidKeys()
     {
@@ -118,7 +210,11 @@ public sealed class InMemoryKeyValueCacheContractTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => cache.PutAsync("key", [1], cancellation.Token));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => cache.PutAsync("key", [1], TimeSpan.FromSeconds(1), cancellation.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
             () => cache.DeleteAsync("key", cancellation.Token));
+
+        Assert.False((await cache.GetAsync("key", CancellationToken.None)).Found);
     }
 
     [Fact]
@@ -154,4 +250,20 @@ public sealed class InMemoryKeyValueCacheContractTests
     }
 
     private static InMemoryKeyValueCache CreateCache() => new();
+
+    private static InMemoryKeyValueCache CreateCache(TimeProvider timeProvider) => new(timeProvider);
+
+    private sealed class ManualTimeProvider : TimeProvider
+    {
+        private long timestamp;
+
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+
+        public override long GetTimestamp() => timestamp;
+
+        public void Advance(TimeSpan duration)
+        {
+            timestamp += duration.Ticks;
+        }
+    }
 }
