@@ -6,7 +6,7 @@ namespace Waymark.Cache;
 public interface IKeyValueCache
 {
     /// <summary>
-    /// Looks up a value by key.
+    /// Looks up a value by key and makes a found live entry most recently used.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is
     /// <see langword="null"/>.</exception>
@@ -19,13 +19,17 @@ public interface IKeyValueCache
 
     /// <summary>
     /// Stores a copy of a value for a key without expiration, replacing any
-    /// current value and expiration policy.
+    /// current value and expiration policy, and making the entry most recently
+    /// used. If necessary, expired entries are reclaimed before the least
+    /// recently used live entries are evicted.
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> or
     /// <paramref name="value"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentException"><paramref name="key"/> is empty.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
+    /// <exception cref="CacheEntryTooLargeException">The key and value payload is
+    /// larger than the cache's configured capacity.</exception>
     Task PutAsync(
         string key,
         byte[] value,
@@ -33,7 +37,9 @@ public interface IKeyValueCache
 
     /// <summary>
     /// Stores a copy of a value for a key with a relative time-to-live, replacing
-    /// any current value and expiration policy.
+    /// any current value and expiration policy, and making the entry most recently
+    /// used. If necessary, expired entries are reclaimed before the least
+    /// recently used live entries are evicted.
     /// </summary>
     /// <remarks>
     /// The value is expired when the current monotonic time is greater than or
@@ -47,6 +53,8 @@ public interface IKeyValueCache
     /// or negative.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
+    /// <exception cref="CacheEntryTooLargeException">The key and value payload is
+    /// larger than the cache's configured capacity.</exception>
     Task PutAsync(
         string key,
         byte[] value,

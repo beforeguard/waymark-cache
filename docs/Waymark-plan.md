@@ -92,7 +92,7 @@ Deliver a thread-safe, process-local cache with:
 
 Status: **Completed** in the first implementation chapter.
 
-### Chapter 2: deterministic TTL expiration - current
+### Chapter 2: deterministic TTL expiration - completed
 
 Add lazy expiration without changing the existing no-expiration write path:
 
@@ -105,18 +105,28 @@ Add lazy expiration without changing the existing no-expiration write path:
 - deletion semantics that cannot resurrect an older value; and
 - deterministic boundary and overwrite tests with no sleeps.
 
-Background cleanup, capacity, and eviction remain outside this chapter.
+Background cleanup, capacity, and eviction remained outside this chapter.
+
+Status: **Completed** in the second implementation chapter.
+
+### Chapter 3: bounded capacity and eviction - current
+
+The current chapter introduces an explicit logical payload-byte capacity and LRU.
+Entries cost the UTF-8 key bytes plus byte-array value bytes; runtime/container
+overhead is deliberately excluded. Successful found reads, writes, and overwrites
+promote entries to MRU. On write pressure, expired entries are reclaimed before live
+entries are evicted from the LRU end. Oversized entries are rejected without
+changing state. Overwrite, delete, and expiration paths keep accounting within the
+configured bound under serialized concurrent access.
+
+The constructors preserve a 64 MiB default for compatibility while allowing an
+explicit user limit. Deterministic tests cover exact fits, UTF-8 accounting,
+oversized admission, multiple LRU victims, stale-first cleanup, overwrite deltas,
+failure/cancellation atomicity, and concurrent capacity pressure.
+
+Periodic expiration, other eviction policies, and persistence remain out of scope.
 
 Status: **Current**.
-
-### Chapter 3: bounded capacity and eviction
-
-Introduce a capacity contract and a single, initially explainable eviction policy
-such as LRU. Cover entry size accounting, overwrite accounting, expired entries,
-admission decisions, deterministic victim selection, and concurrent use. Define
-whether expired entries consume capacity until lazy removal and whether an eviction
-scan may remove only stale entries. Add bounded-memory and policy-invariant tests
-plus focused measurements.
 
 ### Chapter 4: persistence and recovery
 
