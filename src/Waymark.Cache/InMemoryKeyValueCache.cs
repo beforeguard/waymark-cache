@@ -1,22 +1,40 @@
+using System.Text;
+
 namespace Waymark.Cache;
 
 /// <summary>
-/// Provides a thread-safe, process-local cache with lazy expiration and no
-/// persistence or eviction.
+/// Provides a thread-safe, process-local cache with lazy expiration and
+/// least-recently-used eviction.
 /// </summary>
 public sealed class InMemoryKeyValueCache : IKeyValueCache
 {
+    /// <summary>
+    /// The payload-byte capacity used by constructors without an explicit limit.
+    /// </summary>
+    public const long DefaultCapacityBytes = 64 * 1024 * 1024;
+
     private readonly object operationLock = new();
     private readonly Dictionary<string, CacheEntry> values =
         new(StringComparer.Ordinal);
+    private readonly LinkedList<CacheEntry> leastRecentlyUsed = new();
     private readonly TimeProvider timeProvider;
     private readonly long timestampOrigin;
+    private long accountedBytes;
 
     /// <summary>
     /// Initializes a cache using the system monotonic clock.
     /// </summary>
     public InMemoryKeyValueCache()
-        : this(TimeProvider.System)
+        : this(DefaultCapacityBytes, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a cache with an explicit payload-byte capacity.
+    /// </summary>
+    /// <param name="capacityBytes">The positive payload-byte capacity.</param>
+    public InMemoryKeyValueCache(long capacityBytes)
+        : this(capacityBytes, TimeProvider.System)
     {
     }
 
@@ -25,11 +43,50 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
     /// </summary>
     /// <param name="timeProvider">The provider of monotonic timestamps.</param>
     public InMemoryKeyValueCache(TimeProvider timeProvider)
+        : this(DefaultCapacityBytes, timeProvider)
+    {
+    }
+
+    /// <summary>
+    /// Initializes a cache with an explicit payload-byte capacity and monotonic
+    /// time provider.
+    /// </summary>
+    /// <param name="capacityBytes">The positive payload-byte capacity.</param>
+    /// <param name="timeProvider">The provider of monotonic timestamps.</param>
+    public InMemoryKeyValueCache(long capacityBytes, TimeProvider timeProvider)
     {
         ArgumentNullException.ThrowIfNull(timeProvider);
 
+        if (capacityBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(capacityBytes),
+                capacityBytes,
+                "The cache capacity must be greater than zero.");
+        }
+
+        CapacityBytes = capacityBytes;
         this.timeProvider = timeProvider;
         timestampOrigin = timeProvider.GetTimestamp();
+    }
+
+    /// <summary>
+    /// Gets the configured logical payload-byte capacity.
+    /// </summary>
+    public long CapacityBytes { get; }
+
+    /// <summary>
+    /// Gets the current accounted payload bytes.
+    /// </summary>
+    public long AccountedBytes
+    {
+        get
+        {
+            lock (operationLock)
+            {
+                return accountedBytes;
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -51,12 +108,17 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
             if (entry.ExpiresAtTicks is decimal deadline &&
                 GetMonotonicTicks() >= deadline)
             {
-                values.Remove(key);
+                cancellationToken.ThrowIfCancellationRequested();
+                Remove(entry);
                 return Task.FromResult(CacheLookupResult.Missing);
             }
 
+            byte[] result = (byte[])entry.Value.Clone();
+            cancellationToken.ThrowIfCancellationRequested();
+            Touch(entry);
+
             return Task.FromResult(
-                CacheLookupResult.FromValue((byte[])entry.Value.Clone()));
+                CacheLookupResult.FromValue(result));
         }
     }
 
@@ -70,7 +132,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         ArgumentException.ThrowIfNullOrEmpty(key);
         ArgumentNullException.ThrowIfNull(value);
 
-        return PutCore(key, (byte[])value.Clone(), null, cancellationToken);
+        return PutCore(key, value, null, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -92,7 +154,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
                 "The time-to-live must be greater than zero.");
         }
 
-        return PutCore(key, (byte[])value.Clone(), ttl, cancellationToken);
+        return PutCore(key, value, ttl, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -106,26 +168,145 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         lock (operationLock)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return Task.FromResult(values.Remove(key));
+            if (!values.TryGetValue(key, out var entry))
+            {
+                return Task.FromResult(false);
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            Remove(entry);
+            return Task.FromResult(true);
         }
     }
 
     private Task PutCore(
         string key,
-        byte[] storedValue,
+        byte[] value,
         TimeSpan? ttl,
         CancellationToken cancellationToken)
     {
+        long entrySizeBytes = Encoding.UTF8.GetByteCount(key) + (long)value.LongLength;
+        if (entrySizeBytes > CapacityBytes)
+        {
+            throw new CacheEntryTooLargeException(entrySizeBytes, CapacityBytes);
+        }
+
+        byte[] storedValue = (byte[])value.Clone();
+
         lock (operationLock)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            decimal? expiresAtTicks = ttl is TimeSpan duration
-                ? GetMonotonicTicks() + duration.Ticks
-                : null;
+            values.TryGetValue(key, out var existing);
+            long projectedAccountedBytes = accountedBytes;
+            if (existing is not null)
+            {
+                projectedAccountedBytes -= existing.SizeBytes;
+            }
 
-            values[key] = new CacheEntry(storedValue, expiresAtTicks);
+            decimal? nowTicks =
+                ttl is not null ||
+                ExceedsCapacity(projectedAccountedBytes, entrySizeBytes)
+                    ? GetMonotonicTicks()
+                    : null;
+            decimal? expiresAtTicks = ttl is TimeSpan duration
+                ? nowTicks!.Value + duration.Ticks
+                : null;
+            CacheEntry newEntry = new(key, storedValue, expiresAtTicks, entrySizeBytes);
+            HashSet<CacheEntry> entriesToRemove = [];
+
+            cancellationToken.ThrowIfCancellationRequested();
+            if (existing is not null)
+            {
+                entriesToRemove.Add(existing);
+            }
+
+            if (nowTicks is decimal timestamp)
+            {
+                PlanExpiredRemovals(
+                    timestamp,
+                    entrySizeBytes,
+                    ref projectedAccountedBytes,
+                    entriesToRemove);
+            }
+
+            PlanLiveRemovals(
+                entrySizeBytes,
+                ref projectedAccountedBytes,
+                entriesToRemove);
+
+            cancellationToken.ThrowIfCancellationRequested();
+            foreach (CacheEntry entry in entriesToRemove)
+            {
+                Remove(entry);
+            }
+
+            values.Add(key, newEntry);
+            leastRecentlyUsed.AddLast(newEntry.RecencyNode);
+            accountedBytes += entrySizeBytes;
+
             return Task.CompletedTask;
         }
+    }
+
+    private void PlanExpiredRemovals(
+        decimal nowTicks,
+        long incomingEntrySizeBytes,
+        ref long projectedAccountedBytes,
+        HashSet<CacheEntry> entriesToRemove)
+    {
+        LinkedListNode<CacheEntry>? node = leastRecentlyUsed.First;
+        while (
+            node is not null &&
+            ExceedsCapacity(projectedAccountedBytes, incomingEntrySizeBytes))
+        {
+            CacheEntry entry = node.Value;
+            if (
+                !entriesToRemove.Contains(entry) &&
+                entry.ExpiresAtTicks is decimal deadline &&
+                nowTicks >= deadline)
+            {
+                entriesToRemove.Add(entry);
+                projectedAccountedBytes -= entry.SizeBytes;
+            }
+
+            node = node.Next;
+        }
+    }
+
+    private void PlanLiveRemovals(
+        long incomingEntrySizeBytes,
+        ref long projectedAccountedBytes,
+        HashSet<CacheEntry> entriesToRemove)
+    {
+        LinkedListNode<CacheEntry>? node = leastRecentlyUsed.First;
+        while (
+            node is not null &&
+            ExceedsCapacity(projectedAccountedBytes, incomingEntrySizeBytes))
+        {
+            CacheEntry entry = node.Value;
+            if (entriesToRemove.Add(entry))
+            {
+                projectedAccountedBytes -= entry.SizeBytes;
+            }
+
+            node = node.Next;
+        }
+    }
+
+    private bool ExceedsCapacity(long accountedBytes, long incomingEntrySizeBytes) =>
+        accountedBytes > CapacityBytes - incomingEntrySizeBytes;
+
+    private void Touch(CacheEntry entry)
+    {
+        leastRecentlyUsed.Remove(entry.RecencyNode);
+        leastRecentlyUsed.AddLast(entry.RecencyNode);
+    }
+
+    private void Remove(CacheEntry entry)
+    {
+        values.Remove(entry.Key);
+        leastRecentlyUsed.Remove(entry.RecencyNode);
+        accountedBytes -= entry.SizeBytes;
     }
 
     private decimal GetMonotonicTicks() =>
@@ -133,5 +314,29 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
             timestampOrigin,
             timeProvider.GetTimestamp()).Ticks;
 
-    private sealed record CacheEntry(byte[] Value, decimal? ExpiresAtTicks);
+    private sealed class CacheEntry
+    {
+        public CacheEntry(
+            string key,
+            byte[] value,
+            decimal? expiresAtTicks,
+            long sizeBytes)
+        {
+            Key = key;
+            Value = value;
+            ExpiresAtTicks = expiresAtTicks;
+            SizeBytes = sizeBytes;
+            RecencyNode = new LinkedListNode<CacheEntry>(this);
+        }
+
+        public string Key { get; }
+
+        public byte[] Value { get; }
+
+        public decimal? ExpiresAtTicks { get; }
+
+        public long SizeBytes { get; }
+
+        public LinkedListNode<CacheEntry> RecencyNode { get; }
+    }
 }
