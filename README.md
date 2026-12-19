@@ -102,9 +102,56 @@ var cacheWithClock = new InMemoryKeyValueCache(1_000_000, timeProvider);
 ```
 
 The cache currently uses only LRU eviction. It deliberately has no periodic
-expiration, eviction-policy switching, metrics, networking, persistence,
-replication, membership, routing, distributed clock synchronization, or
-distribution.
+expiration, eviction-policy switching, metrics, networking, replication,
+membership, routing, distributed clock synchronization, or distribution.
+
+## Chapter 4: explicit snapshots
+
+`InMemorySnapshotStore` saves and loads a single-node, point-in-time cache
+snapshot; it does not change `IKeyValueCache` or persist mutations automatically.
+
+```csharp
+using var snapshots = new InMemorySnapshotStore();
+await snapshots.SaveAsync(cache, "cache.snapshot");
+var recovered = await snapshots.LoadAsync("cache.snapshot", capacityBytes: 1_000_000);
+```
+
+An existing snapshot restores its recorded capacity, values, and LRU order. If
+the file or its parent directory is missing, loading returns an empty cache with
+the supplied capacity (64 MiB by default). Invalid, truncated, corrupted, or
+unsupported snapshots throw `CacheSnapshotException`; ordinary I/O failures are
+not treated as an empty cache.
+
+Capture holds the cache lock while traversing entries and skips expired entries
+without changing the live cache. Values written after capture are not present in
+the snapshot.
+Snapshots do not persist a process-specific monotonic timestamp: they record
+remaining TTL and UTC capture time. Recovery subtracts elapsed wall-clock time,
+omits expired entries, then starts new monotonic deadlines. Recovery rejects a
+clock earlier than capture. Clock corrections that do not result in such a
+rollback can still cause early or late expiration; accurate elapsed time across
+restarts requires a trustworthy clock. Delays between wall and monotonic clock
+samples can also make recovered entries expire early.
+
+Version 1 uses little-endian numeric fields: eight-byte magic `WAYCACHE`, an
+Int32 version, Int64 capacity and UTC ticks, and Int32 entry count. Entries
+follow an Int32 flags field (zero in version 1). Entries in LRU-to-MRU order
+contain an Int32 key length in UTF-16 code units, the
+little-endian code units, an Int32 value length and value bytes, and Int64 TTL
+ticks (`-1` means no expiration). A SHA-256 digest follows and covers all
+preceding bytes. UTF-16 code units preserve all ordinal keys, including unpaired
+surrogates; capacity accounting still uses UTF-8 byte counts. The digest detects
+accidental corruption, not malicious tampering. Snapshot files are not encrypted
+or authenticated and should be stored in a trusted, access-controlled location.
+
+Saving writes a unique temporary file in the destination directory, flushes file
+data, and replaces the target. Failure or cancellation before replacement leaves
+the previous snapshot unchanged. Atomic replacement depends on the filesystem;
+the containing directory is not explicitly synced, so a successful save does not
+guarantee the rename survives power loss. A store instance serializes its own
+saves; callers must coordinate other instances and processes targeting the same
+path. Dispose the store only after its operations complete. Snapshot capture and
+recovery consume additional memory proportional to the saved entries.
 
 ## Learning workflow
 

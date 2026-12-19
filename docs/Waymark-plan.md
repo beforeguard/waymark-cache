@@ -109,9 +109,9 @@ Background cleanup, capacity, and eviction remained outside this chapter.
 
 Status: **Completed** in the second implementation chapter.
 
-### Chapter 3: bounded capacity and eviction - current
+### Chapter 3: bounded capacity and eviction - implemented
 
-The current chapter introduces an explicit logical payload-byte capacity and LRU.
+This chapter introduces an explicit logical payload-byte capacity and LRU.
 Entries cost the UTF-8 key bytes plus byte-array value bytes; runtime/container
 overhead is deliberately excluded. Successful found reads, writes, and overwrites
 promote entries to MRU. On write pressure, expired entries are reclaimed before live
@@ -126,15 +126,23 @@ failure/cancellation atomicity, and concurrent capacity pressure.
 
 Periodic expiration, other eviction policies, and persistence remain out of scope.
 
-Status: **Current**.
+Status: **Implemented**; final chapter review remains to be recorded.
 
-### Chapter 4: persistence and recovery
+### Chapter 4: persistence and recovery - current
 
-Persist a single-node journal or snapshot format that has explicit versioning,
-integrity checks, and recovery rules. Compare snapshot, append-only, and hybrid
-designs. Test truncation, corruption, partial writes, restart, fsync boundaries,
-and idempotent replay. Preserve TTL semantics through stored monotonic or
-time-domain conversion rules rather than silently changing expiration behavior.
+The first slice is an explicitly requested single-node snapshot. Its versioned
+binary format retains capacity, values, LRU order, remaining TTL, and a
+corruption-detection digest. Recovery subtracts wall-clock time since capture,
+rejects a recovery clock earlier than capture, and establishes new monotonic
+deadlines. Clock adjustments can still affect expiration across restarts.
+
+Writes use a same-directory temporary file, flush its contents, and replace the
+target; rename atomicity depends on the filesystem, and directory metadata is not
+explicitly flushed. Snapshots contain point-in-time state only, and writes after
+capture are not durable until another snapshot. Compare this with an append-only
+journal or hybrid design before adding replay, compaction, or stronger durability.
+
+Status: **Current**; snapshot implementation is the first persistence slice.
 
 ### Chapter 5: networking and protocol
 
