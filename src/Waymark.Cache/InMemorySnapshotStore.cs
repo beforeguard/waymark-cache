@@ -1,0 +1,324 @@
+using System.Diagnostics.CodeAnalysis;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace Waymark.Cache;
+
+/// <summary>
+/// Saves and recovers explicitly requested, point-in-time cache snapshots.
+/// Saves through the same instance are serialized.
+/// </summary>
+public sealed class InMemorySnapshotStore : IDisposable
+{
+    private const int Version = 1;
+    private const int DigestLength = 32;
+    private const int MinimumEntryLength = 18;
+    private static readonly byte[] Magic = "WAYCACHE"u8.ToArray();
+    private readonly SemaphoreSlim saveGate = new(1, 1);
+
+    /// <summary>
+    /// Saves a point-in-time view without modifying the cache. Cancellation
+    /// before publication leaves the previous snapshot unchanged.
+    /// </summary>
+    public async Task SaveAsync(
+        InMemoryKeyValueCache cache,
+        string path,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentNullException.ThrowIfNull(cache);
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        string fullPath = Path.GetFullPath(path);
+        string directory = Path.GetDirectoryName(fullPath)
+            ?? throw new ArgumentException("The snapshot path must have a directory.", nameof(path));
+
+        await saveGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            InMemoryKeyValueCache.SnapshotState snapshot = cache.CaptureSnapshot(cancellationToken);
+            string temporaryPath = Path.Combine(directory, $".waymark-{Guid.NewGuid():N}.tmp");
+            bool temporaryCreated = false;
+            try
+            {
+                await using (var stream = new FileStream(
+                    temporaryPath, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+                    65536, FileOptions.Asynchronous))
+                {
+                    temporaryCreated = true;
+                    using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+                    {
+                        WriteSnapshot(writer, snapshot, cancellationToken);
+                        writer.Flush();
+                    }
+
+                    long payloadLength = stream.Position;
+                    stream.Position = 0;
+                    byte[] digest = await ComputeDigestAsync(
+                        stream, payloadLength, cancellationToken).ConfigureAwait(false);
+                    await stream.WriteAsync(digest, cancellationToken).ConfigureAwait(false);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    stream.Flush(flushToDisk: true);
+                }
+
+                cancellationToken.ThrowIfCancellationRequested();
+                File.Move(temporaryPath, fullPath, overwrite: true);
+                temporaryCreated = false;
+            }
+            finally
+            {
+                if (temporaryCreated)
+                {
+                    File.Delete(temporaryPath);
+                }
+            }
+        }
+        finally
+        {
+            saveGate.Release();
+        }
+    }
+
+    /// <summary>
+    /// Loads a snapshot or creates an empty cache when the file is absent.
+    /// Existing snapshots retain their recorded capacity.
+    /// </summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static",
+        Justification = "Load and save are provided by the same snapshot store API.")]
+    public async Task<InMemoryKeyValueCache> LoadAsync(
+        string path,
+        long capacityBytes = InMemoryKeyValueCache.DefaultCapacityBytes,
+        TimeProvider? timeProvider = null,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentException.ThrowIfNullOrEmpty(path);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacityBytes);
+        TimeProvider clock = timeProvider ?? TimeProvider.System;
+
+        FileStream stream;
+        try
+        {
+            stream = new FileStream(
+                path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
+                65536, FileOptions.Asynchronous);
+        }
+        catch (FileNotFoundException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new InMemoryKeyValueCache(capacityBytes, clock);
+        }
+        catch (DirectoryNotFoundException)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return new InMemoryKeyValueCache(capacityBytes, clock);
+        }
+
+        await using (stream.ConfigureAwait(false))
+        {
+            long payloadLength = stream.Length - DigestLength;
+            if (payloadLength < Magic.Length + (3 * sizeof(int)) + (2 * sizeof(long)))
+            {
+                throw new CacheSnapshotException("The snapshot is truncated.");
+            }
+
+            byte[] calculated = await ComputeDigestAsync(
+                stream, payloadLength, cancellationToken).ConfigureAwait(false);
+            byte[] stored = new byte[DigestLength];
+            try
+            {
+                await stream.ReadExactlyAsync(stored, cancellationToken).ConfigureAwait(false);
+            }
+            catch (EndOfStreamException exception)
+            {
+                throw new CacheSnapshotException("The snapshot is truncated.", exception);
+            }
+
+            if (!CryptographicOperations.FixedTimeEquals(calculated, stored))
+            {
+                throw new CacheSnapshotException("The snapshot integrity check failed.");
+            }
+
+            stream.Position = 0;
+            InMemoryKeyValueCache.SnapshotState snapshot;
+            try
+            {
+                snapshot = ReadSnapshot(stream, payloadLength, cancellationToken);
+            }
+            catch (EndOfStreamException exception)
+            {
+                throw new CacheSnapshotException("The snapshot is truncated.", exception);
+            }
+
+            return InMemoryKeyValueCache.RestoreSnapshot(snapshot, clock, cancellationToken);
+        }
+    }
+
+    /// <summary>Releases the save gate after all operations have completed.</summary>
+    public void Dispose() => saveGate.Dispose();
+
+    private static void WriteSnapshot(
+        BinaryWriter writer,
+        InMemoryKeyValueCache.SnapshotState snapshot,
+        CancellationToken cancellationToken)
+    {
+        writer.Write(Magic);
+        writer.Write(Version);
+        writer.Write(snapshot.CapacityBytes);
+        writer.Write(snapshot.CapturedAt.UtcTicks);
+        writer.Write(snapshot.Entries.Count);
+        writer.Write(0);
+        foreach (InMemoryKeyValueCache.SnapshotEntry entry in snapshot.Entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            writer.Write(entry.Key.Length);
+            for (int i = 0; i < entry.Key.Length; i++)
+            {
+                if (i % 65536 == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                writer.Write((ushort)entry.Key[i]);
+            }
+
+            writer.Write(entry.Value.Length);
+            for (int offset = 0; offset < entry.Value.Length;)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                int count = Math.Min(65536, entry.Value.Length - offset);
+                writer.Write(entry.Value, offset, count);
+                offset += count;
+            }
+
+            writer.Write(entry.RemainingTtlTicks ?? -1);
+        }
+    }
+
+    private static InMemoryKeyValueCache.SnapshotState ReadSnapshot(
+        Stream stream,
+        long payloadLength,
+        CancellationToken cancellationToken)
+    {
+        using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+        if (!reader.ReadBytes(Magic.Length).AsSpan().SequenceEqual(Magic))
+        {
+            throw new CacheSnapshotException("The snapshot magic is invalid.");
+        }
+
+        if (reader.ReadInt32() != Version)
+        {
+            throw new CacheSnapshotException("The snapshot version is not supported.");
+        }
+
+        long capacity = reader.ReadInt64();
+        long capturedTicks = reader.ReadInt64();
+        int count = reader.ReadInt32();
+        int flags = reader.ReadInt32();
+        if (capacity <= 0 ||
+            capturedTicks < DateTimeOffset.MinValue.UtcTicks ||
+            capturedTicks > DateTimeOffset.MaxValue.UtcTicks ||
+            count < 0 ||
+            flags != 0 ||
+            count > capacity ||
+            count > (payloadLength - stream.Position) / MinimumEntryLength)
+        {
+            throw new CacheSnapshotException("The snapshot header is invalid.");
+        }
+
+        List<InMemoryKeyValueCache.SnapshotEntry> entries = [];
+        HashSet<string> keys = new(StringComparer.Ordinal);
+        long accounted = 0;
+        for (int i = 0; i < count; i++)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            EnsureAvailable(stream, payloadLength, sizeof(int));
+            int keyLength = reader.ReadInt32();
+            if (keyLength <= 0 || keyLength > Array.MaxLength || keyLength > capacity - accounted)
+            {
+                throw new CacheSnapshotException("The snapshot key length is invalid.");
+            }
+
+            EnsureAvailable(stream, payloadLength, ((long)keyLength * sizeof(ushort)) + sizeof(int));
+            char[] characters = new char[keyLength];
+            for (int j = 0; j < characters.Length; j++)
+            {
+                if (j % 65536 == 0)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                }
+
+                characters[j] = (char)reader.ReadUInt16();
+            }
+
+            string key = new(characters);
+            long keySize = Encoding.UTF8.GetByteCount(key);
+            int valueLength = reader.ReadInt32();
+            if (valueLength < 0 || keySize > capacity - accounted ||
+                valueLength > capacity - accounted - keySize)
+            {
+                throw new CacheSnapshotException("The snapshot exceeds its capacity.");
+            }
+
+            EnsureAvailable(stream, payloadLength, (long)valueLength + sizeof(long));
+            byte[] value = reader.ReadBytes(valueLength);
+            if (value.Length != valueLength)
+            {
+                throw new CacheSnapshotException("The snapshot is truncated.");
+            }
+
+            long ttl = reader.ReadInt64();
+            if (ttl != -1 && ttl <= 0)
+            {
+                throw new CacheSnapshotException("The snapshot TTL is invalid.");
+            }
+
+            if (!keys.Add(key))
+            {
+                throw new CacheSnapshotException("The snapshot contains duplicate keys.");
+            }
+
+            accounted += keySize + valueLength;
+            entries.Add(new InMemoryKeyValueCache.SnapshotEntry(key, value, ttl == -1 ? null : ttl));
+        }
+
+        if (stream.Position != payloadLength)
+        {
+            throw new CacheSnapshotException("The snapshot contains unexpected data.");
+        }
+
+        return new InMemoryKeyValueCache.SnapshotState(
+            capacity, new DateTimeOffset(capturedTicks, TimeSpan.Zero), entries);
+    }
+
+    private static void EnsureAvailable(Stream stream, long payloadLength, long length)
+    {
+        if (length < 0 || stream.Position > payloadLength - length)
+        {
+            throw new CacheSnapshotException("The snapshot is truncated.");
+        }
+    }
+
+    private static async Task<byte[]> ComputeDigestAsync(
+        Stream stream,
+        long length,
+        CancellationToken cancellationToken)
+    {
+        using IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = new byte[65536];
+        while (length > 0)
+        {
+            int read = await stream.ReadAsync(
+                buffer.AsMemory(0, (int)Math.Min(buffer.Length, length)),
+                cancellationToken).ConfigureAwait(false);
+            if (read == 0)
+            {
+                throw new CacheSnapshotException("The snapshot is truncated.");
+            }
+
+            hash.AppendData(buffer, 0, read);
+            length -= read;
+        }
+
+        return hash.GetHashAndReset();
+    }
+}

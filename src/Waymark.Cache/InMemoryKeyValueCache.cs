@@ -179,6 +179,77 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         }
     }
 
+    internal SnapshotState CaptureSnapshot(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (operationLock)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            DateTimeOffset capturedAt = timeProvider.GetUtcNow();
+            decimal now = GetMonotonicTicks();
+            List<SnapshotEntry> entries = new(values.Count);
+            foreach (CacheEntry entry in leastRecentlyUsed)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (entry.ExpiresAtTicks is decimal deadline && deadline <= now)
+                {
+                    continue;
+                }
+
+                long? remainingTicks = entry.ExpiresAtTicks is decimal expiration
+                    ? decimal.ToInt64(expiration - now)
+                    : null;
+                entries.Add(new SnapshotEntry(entry.Key, entry.Value, remainingTicks));
+            }
+
+            return new SnapshotState(CapacityBytes, capturedAt, entries);
+        }
+    }
+
+    internal static InMemoryKeyValueCache RestoreSnapshot(
+        SnapshotState snapshot,
+        TimeProvider timeProvider,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var cache = new InMemoryKeyValueCache(snapshot.CapacityBytes, timeProvider);
+        decimal now = cache.GetMonotonicTicks();
+        DateTimeOffset recoveredAt = timeProvider.GetUtcNow();
+        if (recoveredAt < snapshot.CapturedAt)
+        {
+            throw new CacheSnapshotException(
+                "The recovery clock is earlier than the snapshot capture time.");
+        }
+
+        long elapsedTicks = (recoveredAt - snapshot.CapturedAt).Ticks;
+        foreach (SnapshotEntry entry in snapshot.Entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (entry.RemainingTtlTicks is long remaining && remaining <= elapsedTicks)
+            {
+                continue;
+            }
+
+            decimal? deadline = entry.RemainingTtlTicks is long ttl
+                ? now + (ttl - elapsedTicks)
+                : null;
+            long size = Encoding.UTF8.GetByteCount(entry.Key) + (long)entry.Value.Length;
+            CacheEntry restored = new(entry.Key, entry.Value, deadline, size);
+            cache.values.Add(entry.Key, restored);
+            cache.leastRecentlyUsed.AddLast(restored.RecencyNode);
+            cache.accountedBytes += size;
+        }
+
+        return cache;
+    }
+
+    internal sealed record SnapshotEntry(string Key, byte[] Value, long? RemainingTtlTicks);
+
+    internal sealed record SnapshotState(
+        long CapacityBytes,
+        DateTimeOffset CapturedAt,
+        IReadOnlyList<SnapshotEntry> Entries);
+
     private Task PutCore(
         string key,
         byte[] value,
