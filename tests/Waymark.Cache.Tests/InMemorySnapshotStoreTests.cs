@@ -36,10 +36,10 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
     }
 
     [Fact]
-    public async Task RoundTripPreservesAllOrdinalKeysAndUtf8Accounting()
+    public async Task RoundTripPreservesUnicodeKeysAndUtf8Accounting()
     {
         var cache = new InMemoryKeyValueCache(100);
-        await cache.PutAsync("\uD800", [1]);
+        await cache.PutAsync("\uD83D\uDE00", [1]);
         await cache.PutAsync("\uFFFD", [2]);
         await cache.PutAsync("é", [3, 4]);
         long accounted = cache.AccountedBytes;
@@ -48,7 +48,7 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
         var restored = await store.LoadAsync(SnapshotPath);
 
         Assert.Equal(accounted, restored.AccountedBytes);
-        Assert.Equal([1], (await restored.GetAsync("\uD800")).Value);
+        Assert.Equal([1], (await restored.GetAsync("\uD83D\uDE00")).Value);
         Assert.Equal([2], (await restored.GetAsync("\uFFFD")).Value);
         Assert.Equal([3, 4], (await restored.GetAsync("é")).Value);
     }
@@ -229,6 +229,7 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
     [InlineData("count")]
     [InlineData("flags")]
     [InlineData("key-length")]
+    [InlineData("key-unicode")]
     [InlineData("value-length")]
     [InlineData("ttl")]
     [InlineData("duplicate")]
@@ -247,6 +248,7 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
             case "count": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(28), int.MaxValue); break;
             case "flags": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(32), 1); break;
             case "key-length": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(36), int.MaxValue); break;
+            case "key-unicode": BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(40), 0xD800); break;
             case "value-length": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(42), int.MaxValue); break;
             case "ttl": BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(47), 0); break;
             case "duplicate": data[59] = (byte)'a'; break;

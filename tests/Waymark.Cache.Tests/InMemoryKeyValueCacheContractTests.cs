@@ -198,6 +198,44 @@ public sealed class InMemoryKeyValueCacheContractTests
             () => cache.DeleteAsync(string.Empty, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData(0xD800, false)]
+    [InlineData(0xDC00, false)]
+    [InlineData(0xD800, true)]
+    [InlineData(0xDC00, true)]
+    public async Task PublicMethodsRejectMalformedUnicodeKeys(int codeUnit, bool embedded)
+    {
+        string malformed = new((char)codeUnit, 1);
+        string key = embedded ? $"before{malformed}after" : malformed;
+        var cache = CreateCache();
+        await cache.PutAsync("existing", [1], CancellationToken.None);
+        long accounted = cache.AccountedBytes;
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.GetAsync(key, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(key, [2], CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(
+                key, [2], TimeSpan.FromSeconds(1), CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.DeleteAsync(key, CancellationToken.None));
+
+        Assert.Equal(accounted, cache.AccountedBytes);
+        Assert.Equal([1], (await cache.GetAsync("existing", CancellationToken.None)).Value);
+    }
+
+    [Fact]
+    public async Task PublicMethodsAcceptValidUnicodeSurrogatePairs()
+    {
+        const string key = "\uD83D\uDE00";
+        var cache = CreateCache();
+
+        await cache.PutAsync(key, [1], CancellationToken.None);
+        Assert.Equal([1], (await cache.GetAsync(key, CancellationToken.None)).Value);
+        Assert.True(await cache.DeleteAsync(key, CancellationToken.None));
+    }
+
     [Fact]
     public async Task PublicMethodsRespectCancellation()
     {

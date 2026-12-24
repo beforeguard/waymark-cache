@@ -10,7 +10,8 @@ public interface IKeyValueCache
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is
     /// <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
+    /// contains an unpaired UTF-16 surrogate.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
     Task<CacheLookupResult> GetAsync(
@@ -25,7 +26,8 @@ public interface IKeyValueCache
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> or
     /// <paramref name="value"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
+    /// contains an unpaired UTF-16 surrogate.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
     /// <exception cref="CacheEntryTooLargeException">The key and value payload is
@@ -48,7 +50,8 @@ public interface IKeyValueCache
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> or
     /// <paramref name="value"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
+    /// contains an unpaired UTF-16 surrogate.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="ttl"/> is zero
     /// or negative.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
@@ -66,7 +69,8 @@ public interface IKeyValueCache
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is
     /// <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
+    /// contains an unpaired UTF-16 surrogate.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
     Task<bool> DeleteAsync(

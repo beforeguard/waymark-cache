@@ -251,6 +251,12 @@ public sealed class InMemorySnapshotStore : IDisposable
             }
 
             string key = new(characters);
+            if (!CacheKey.IsWellFormedUnicode(key))
+            {
+                throw new CacheSnapshotException(
+                    "The snapshot key is not well-formed Unicode text.");
+            }
+
             long keySize = Encoding.UTF8.GetByteCount(key);
             int valueLength = reader.ReadInt32();
             if (valueLength < 0 || keySize > capacity - accounted ||
