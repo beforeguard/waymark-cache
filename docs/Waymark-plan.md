@@ -80,9 +80,12 @@ demonstrated.
 Deliver a thread-safe, process-local cache with:
 
 - explicit found/missing lookup results;
-- ordinal, well-formed Unicode string-key semantics;
-- non-null, non-empty key validation and non-null byte values;
-- rejection of unpaired UTF-16 surrogates at the cache API and snapshot boundary;
+- ordinal string-key semantics with no case-folding or Unicode normalization;
+- a 1,024-byte UTF-8 key limit and rejection of blank, control, separator, and
+  format-character keys;
+- non-null, non-blank key validation and non-null byte values;
+- rejection of malformed UTF-16 at the cache API and malformed UTF-8 at the
+  snapshot boundary;
 - defensive copies on both write and read;
 - cancellation checks before validation and before state access;
 - serialized lookup, mutation, and deletion;
@@ -132,7 +135,7 @@ Status: **Implemented**; final chapter review remains to be recorded.
 ### Chapter 4: persistence and recovery - current
 
 The first slice is an explicitly requested single-node snapshot. Its versioned
-binary format retains capacity, values, LRU order, remaining TTL, and a
+binary format retains capacity, UTF-8 keys, values, LRU order, remaining TTL, and a
 corruption-detection digest. Recovery subtracts wall-clock time since capture,
 rejects a recovery clock earlier than capture, and establishes new monotonic
 deadlines. Clock adjustments can still affect expiration across restarts.
@@ -142,6 +145,11 @@ target; rename atomicity depends on the filesystem, and directory metadata is no
 explicitly flushed. Snapshots contain point-in-time state only, and writes after
 capture are not durable until another snapshot. Compare this with an append-only
 journal or hybrid design before adding replay, compaction, or stronger durability.
+
+UTF-8 is the common external representation for key limits, capacity accounting,
+snapshots, and the future network protocol. The project has no released
+compatibility commitment, so the development snapshot version may change
+directly when its contract changes; invalid-key snapshots are rejected.
 
 Status: **Current**; snapshot implementation is the first persistence slice.
 

@@ -3,6 +3,12 @@ namespace Waymark.Cache;
 /// <summary>
 /// Defines the single-node byte-oriented cache contract.
 /// </summary>
+/// <remarks>
+/// Keys use exact ordinal comparison, are not Unicode-normalized, must contain
+/// a non-whitespace character, and cannot exceed
+/// <see cref="InMemoryKeyValueCache.MaxKeyLengthBytes"/> UTF-8 bytes. Control,
+/// format, line-separator, and paragraph-separator characters are not accepted.
+/// </remarks>
 public interface IKeyValueCache
 {
     /// <summary>
@@ -10,8 +16,8 @@ public interface IKeyValueCache
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is
     /// <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
-    /// contains an unpaired UTF-16 surrogate.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> violates the
+    /// documented key length, whitespace, Unicode, or character policy.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
     Task<CacheLookupResult> GetAsync(
@@ -26,8 +32,8 @@ public interface IKeyValueCache
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> or
     /// <paramref name="value"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
-    /// contains an unpaired UTF-16 surrogate.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> violates the
+    /// documented key length, whitespace, Unicode, or character policy.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
     /// <exception cref="CacheEntryTooLargeException">The key and value payload is
@@ -50,8 +56,8 @@ public interface IKeyValueCache
     /// </remarks>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> or
     /// <paramref name="value"/> is <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
-    /// contains an unpaired UTF-16 surrogate.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> violates the
+    /// documented key length, whitespace, Unicode, or character policy.</exception>
     /// <exception cref="ArgumentOutOfRangeException"><paramref name="ttl"/> is zero
     /// or negative.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
@@ -69,8 +75,8 @@ public interface IKeyValueCache
     /// </summary>
     /// <exception cref="ArgumentNullException"><paramref name="key"/> is
     /// <see langword="null"/>.</exception>
-    /// <exception cref="ArgumentException"><paramref name="key"/> is empty or
-    /// contains an unpaired UTF-16 surrogate.</exception>
+    /// <exception cref="ArgumentException"><paramref name="key"/> violates the
+    /// documented key length, whitespace, Unicode, or character policy.</exception>
     /// <exception cref="OperationCanceledException"><paramref name="cancellationToken"/>
     /// is canceled.</exception>
     Task<bool> DeleteAsync(
