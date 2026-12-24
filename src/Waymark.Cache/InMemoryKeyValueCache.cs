@@ -95,7 +95,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ArgumentException.ThrowIfNullOrEmpty(key);
+        CacheKey.Validate(key);
 
         lock (operationLock)
         {
@@ -129,7 +129,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ArgumentException.ThrowIfNullOrEmpty(key);
+        CacheKey.Validate(key);
         ArgumentNullException.ThrowIfNull(value);
 
         return PutCore(key, value, null, cancellationToken);
@@ -143,7 +143,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ArgumentException.ThrowIfNullOrEmpty(key);
+        CacheKey.Validate(key);
         ArgumentNullException.ThrowIfNull(value);
 
         if (ttl <= TimeSpan.Zero)
@@ -163,7 +163,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        ArgumentException.ThrowIfNullOrEmpty(key);
+        CacheKey.Validate(key);
 
         lock (operationLock)
         {

@@ -80,8 +80,9 @@ demonstrated.
 Deliver a thread-safe, process-local cache with:
 
 - explicit found/missing lookup results;
-- ordinal string-key semantics;
+- ordinal, well-formed Unicode string-key semantics;
 - non-null, non-empty key validation and non-null byte values;
+- rejection of unpaired UTF-16 surrogates at the cache API and snapshot boundary;
 - defensive copies on both write and read;
 - cancellation checks before validation and before state access;
 - serialized lookup, mutation, and deletion;

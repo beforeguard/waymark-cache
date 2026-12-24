@@ -31,8 +31,9 @@ docker compose run --rm test
 ## Chapters 1-3: in-memory cache with TTL and bounded LRU
 
 `IKeyValueCache` is the API boundary for a single-node, process-local cache. It
-stores non-null byte arrays under non-null, non-empty string keys. The string
-comparison is ordinal.
+stores non-null byte arrays under non-null, non-empty string keys. Keys must
+contain well-formed Unicode text: unpaired UTF-16 surrogates are rejected, while
+valid surrogate pairs remain supported. The string comparison is ordinal.
 
 - `GetAsync` returns a `CacheLookupResult`. A missing entry has `Found == false`
   and `Value == null`; a found value is never null.
@@ -51,7 +52,8 @@ comparison is ordinal.
 - `DeleteAsync` returns whether a value existed before the deletion.
 - `PutAsync` rejects a null value, and the TTL overload rejects zero or negative
   durations with `ArgumentOutOfRangeException`. Every method rejects a null key
-  with `ArgumentNullException` and an empty key with `ArgumentException`.
+  with `ArgumentNullException` and an empty or malformed Unicode key with
+  `ArgumentException`.
 - Each cache has a positive payload-byte `CapacityBytes` limit. The default is
   `InMemoryKeyValueCache.DefaultCapacityBytes` (64 MiB), and both `capacityBytes`
   constructors require an explicit positive limit.
@@ -139,10 +141,11 @@ follow an Int32 flags field (zero in version 1). Entries in LRU-to-MRU order
 contain an Int32 key length in UTF-16 code units, the
 little-endian code units, an Int32 value length and value bytes, and Int64 TTL
 ticks (`-1` means no expiration). A SHA-256 digest follows and covers all
-preceding bytes. UTF-16 code units preserve all ordinal keys, including unpaired
-surrogates; capacity accounting still uses UTF-8 byte counts. The digest detects
-accidental corruption, not malicious tampering. Snapshot files are not encrypted
-or authenticated and should be stored in a trusted, access-controlled location.
+preceding bytes. UTF-16 code units preserve every accepted well-formed Unicode
+key, and loading rejects malformed surrogate sequences; capacity accounting still
+uses UTF-8 byte counts. The digest detects accidental corruption, not malicious
+tampering. Snapshot files are not encrypted or authenticated and should be stored
+in a trusted, access-controlled location.
 
 Saving writes a unique temporary file in the destination directory, flushes file
 data, and replaces the target. Failure or cancellation before replacement leaves
