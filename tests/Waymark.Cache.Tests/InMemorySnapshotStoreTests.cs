@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace Waymark.Cache.Tests;
 
@@ -63,12 +64,38 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
 
         byte[] expected = Convert.FromHexString(
             "5741594341434845" + "01000000" + "0A00000000000000" +
-            "0000000000000000" + "01000000" + "00000000" + "01000000" + "6100" +
+            "0000000000000000" + "01000000" + "00000000" + "01000000" + "61" +
             "01000000" + "07" + "0200000000000000");
         BinaryPrimitives.WriteInt64LittleEndian(expected.AsSpan(20), clock.GetUtcNow().UtcTicks);
         byte[] actual = await File.ReadAllBytesAsync(SnapshotPath);
         Assert.Equal(expected, actual[..^32]);
         Assert.Equal(SHA256.HashData(expected), actual[^32..]);
+    }
+
+    [Fact]
+    public async Task SnapshotSerializesUnicodeKeysAsUtf8Bytes()
+    {
+        var cache = new InMemoryKeyValueCache();
+        await cache.PutAsync("\uD83D\uDE00", [1]);
+        await store.SaveAsync(cache, SnapshotPath);
+
+        byte[] snapshot = await File.ReadAllBytesAsync(SnapshotPath);
+        Assert.Equal(4, BinaryPrimitives.ReadInt32LittleEndian(snapshot.AsSpan(36)));
+        Assert.Equal(
+            Convert.FromHexString("F09F9880"),
+            snapshot[40..44]);
+    }
+
+    [Theory]
+    [MemberData(nameof(InvalidSnapshotKeys))]
+    public async Task RejectsSnapshotKeysOutsideTheCacheContract(byte[] keyBytes)
+    {
+        await File.WriteAllBytesAsync(
+            SnapshotPath,
+            CreateSnapshot(keyBytes, capacityBytes: 2048));
+
+        await Assert.ThrowsAsync<CacheSnapshotException>(
+            () => store.LoadAsync(SnapshotPath));
     }
 
     [Fact]
@@ -204,8 +231,9 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
         string destination = Path.Combine(directory, "existing-directory");
         Directory.CreateDirectory(destination);
 
-        await Assert.ThrowsAnyAsync<IOException>(
+        Exception exception = await Assert.ThrowsAnyAsync<Exception>(
             () => store.SaveAsync(new InMemoryKeyValueCache(), destination));
+        Assert.True(exception is IOException or UnauthorizedAccessException);
         Assert.Empty(Directory.GetFiles(directory));
         Assert.True(Directory.Exists(destination));
     }
@@ -229,7 +257,7 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
     [InlineData("count")]
     [InlineData("flags")]
     [InlineData("key-length")]
-    [InlineData("key-unicode")]
+    [InlineData("key-utf8")]
     [InlineData("value-length")]
     [InlineData("ttl")]
     [InlineData("duplicate")]
@@ -248,10 +276,10 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
             case "count": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(28), int.MaxValue); break;
             case "flags": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(32), 1); break;
             case "key-length": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(36), int.MaxValue); break;
-            case "key-unicode": BinaryPrimitives.WriteUInt16LittleEndian(data.AsSpan(40), 0xD800); break;
-            case "value-length": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(42), int.MaxValue); break;
-            case "ttl": BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(47), 0); break;
-            case "duplicate": data[59] = (byte)'a'; break;
+            case "key-utf8": data[40] = 0xFF; break;
+            case "value-length": BinaryPrimitives.WriteInt32LittleEndian(data.AsSpan(41), int.MaxValue); break;
+            case "ttl": BinaryPrimitives.WriteInt64LittleEndian(data.AsSpan(46), 0); break;
+            case "duplicate": data[58] = (byte)'a'; break;
         }
 
         SHA256.HashData(data.AsSpan(0, data.Length - 32)).CopyTo(data, data.Length - 32);
@@ -284,6 +312,41 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
     }
 
     private string SnapshotPath => Path.Combine(directory, "snapshot.bin");
+
+    public static TheoryData<byte[]> InvalidSnapshotKeys() =>
+        new()
+        {
+            new byte[] { 0xFF },
+            Encoding.UTF8.GetBytes(" "),
+            Encoding.UTF8.GetBytes("\0"),
+            Encoding.UTF8.GetBytes("\u200E"),
+            Encoding.ASCII.GetBytes(new string('a', 1025)),
+        };
+
+    private static byte[] CreateSnapshot(byte[] keyBytes, long capacityBytes)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true))
+        {
+            writer.Write("WAYCACHE"u8.ToArray());
+            writer.Write(1);
+            writer.Write(capacityBytes);
+            writer.Write(DateTimeOffset.MinValue.UtcTicks);
+            writer.Write(1);
+            writer.Write(0);
+            writer.Write(keyBytes.Length);
+            writer.Write(keyBytes);
+            writer.Write(1);
+            writer.Write((byte)7);
+            writer.Write(-1L);
+        }
+
+        byte[] payload = stream.ToArray();
+        byte[] result = new byte[payload.Length + 32];
+        payload.CopyTo(result, 0);
+        SHA256.HashData(payload).CopyTo(result, payload.Length);
+        return result;
+    }
 
     private sealed class ManualClock : TimeProvider
     {

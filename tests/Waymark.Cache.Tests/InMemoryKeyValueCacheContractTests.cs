@@ -237,6 +237,95 @@ public sealed class InMemoryKeyValueCacheContractTests
     }
 
     [Fact]
+    public async Task PublicMethodsEnforceTheMaximumKeyLengthInUtf8Bytes()
+    {
+        string maximum = new('a', InMemoryKeyValueCache.MaxKeyLengthBytes);
+        string oversized = maximum + "a";
+        var cache = CreateCache();
+        await cache.PutAsync("existing", [1], CancellationToken.None);
+        long accounted = cache.AccountedBytes;
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.GetAsync(oversized, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(oversized, [2], CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(
+                oversized, [2], TimeSpan.FromSeconds(1), CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.DeleteAsync(oversized, CancellationToken.None));
+
+        Assert.Equal(accounted, cache.AccountedBytes);
+        await cache.PutAsync(maximum, [2], CancellationToken.None);
+        Assert.True((await cache.GetAsync(maximum, CancellationToken.None)).Found);
+        Assert.True(await cache.DeleteAsync(maximum, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PublicMethodsMeasureKeyLengthAsUtf8Bytes()
+    {
+        string maximum = new('é', InMemoryKeyValueCache.MaxKeyLengthBytes / 2);
+        string oversized = maximum + "a";
+        var cache = CreateCache();
+
+        await cache.PutAsync(maximum, [1], CancellationToken.None);
+        Assert.Equal(
+            InMemoryKeyValueCache.MaxKeyLengthBytes + 1,
+            cache.AccountedBytes);
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(oversized, [1], CancellationToken.None));
+    }
+
+    [Theory]
+    [MemberData(nameof(DisallowedKeys))]
+    public async Task PublicMethodsRejectDisallowedCharacters(string key)
+    {
+        var cache = CreateCache();
+        await cache.PutAsync("existing", [1], CancellationToken.None);
+        long accounted = cache.AccountedBytes;
+
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.GetAsync(key, CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(key, [2], CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.PutAsync(
+                key, [2], TimeSpan.FromSeconds(1), CancellationToken.None));
+        await Assert.ThrowsAsync<ArgumentException>(
+            () => cache.DeleteAsync(key, CancellationToken.None));
+
+        Assert.Equal(accounted, cache.AccountedBytes);
+    }
+
+    [Theory]
+    [InlineData("a b")]
+    [InlineData("\uD83D\uDE00")]
+    [InlineData("é")]
+    public async Task PublicMethodsAcceptVisibleKeysContainingSupportedCharacters(string key)
+    {
+        var cache = CreateCache();
+
+        await cache.PutAsync(key, [1], CancellationToken.None);
+
+        Assert.Equal([1], (await cache.GetAsync(key, CancellationToken.None)).Value);
+    }
+
+    [Fact]
+    public async Task KeyEqualityIsCaseSensitiveAndDoesNotNormalizeUnicode()
+    {
+        var cache = CreateCache();
+        await cache.PutAsync("Key", [1], CancellationToken.None);
+        await cache.PutAsync("key", [2], CancellationToken.None);
+        await cache.PutAsync("é", [3], CancellationToken.None);
+        await cache.PutAsync("e\u0301", [4], CancellationToken.None);
+
+        Assert.Equal([1], (await cache.GetAsync("Key")).Value);
+        Assert.Equal([2], (await cache.GetAsync("key")).Value);
+        Assert.Equal([3], (await cache.GetAsync("é")).Value);
+        Assert.Equal([4], (await cache.GetAsync("e\u0301")).Value);
+    }
+
+    [Fact]
     public async Task PublicMethodsRespectCancellation()
     {
         var cache = CreateCache();
@@ -290,6 +379,21 @@ public sealed class InMemoryKeyValueCacheContractTests
     private static InMemoryKeyValueCache CreateCache() => new();
 
     private static InMemoryKeyValueCache CreateCache(TimeProvider timeProvider) => new(timeProvider);
+
+    public static TheoryData<string> DisallowedKeys() =>
+        new()
+        {
+            "\0",
+            "\t",
+            "before\u007Fafter",
+            "\u2028",
+            "\u2029",
+            "\u200B",
+            "\u200E",
+            "\u2060",
+            " ",
+            "\u00A0",
+        };
 
     private sealed class ManualTimeProvider : TimeProvider
     {

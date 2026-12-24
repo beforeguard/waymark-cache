@@ -12,7 +12,7 @@ public sealed class InMemorySnapshotStore : IDisposable
 {
     private const int Version = 1;
     private const int DigestLength = 32;
-    private const int MinimumEntryLength = 18;
+    private const int MinimumEntryLength = 17;
     private static readonly byte[] Magic = "WAYCACHE"u8.ToArray();
     private readonly SemaphoreSlim saveGate = new(1, 1);
 
@@ -170,17 +170,9 @@ public sealed class InMemorySnapshotStore : IDisposable
         foreach (InMemoryKeyValueCache.SnapshotEntry entry in snapshot.Entries)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            writer.Write(entry.Key.Length);
-            for (int i = 0; i < entry.Key.Length; i++)
-            {
-                if (i % 65536 == 0)
-                {
-                    cancellationToken.ThrowIfCancellationRequested();
-                }
-
-                writer.Write((ushort)entry.Key[i]);
-            }
-
+            byte[] keyBytes = CacheKey.Encode(entry.Key);
+            writer.Write(keyBytes.Length);
+            writer.Write(keyBytes);
             writer.Write(entry.Value.Length);
             for (int offset = 0; offset < entry.Value.Length;)
             {
@@ -233,31 +225,37 @@ public sealed class InMemorySnapshotStore : IDisposable
             cancellationToken.ThrowIfCancellationRequested();
             EnsureAvailable(stream, payloadLength, sizeof(int));
             int keyLength = reader.ReadInt32();
-            if (keyLength <= 0 || keyLength > Array.MaxLength || keyLength > capacity - accounted)
+            if (keyLength <= 0 ||
+                keyLength > InMemoryKeyValueCache.MaxKeyLengthBytes ||
+                keyLength > capacity - accounted)
             {
                 throw new CacheSnapshotException("The snapshot key length is invalid.");
             }
 
-            EnsureAvailable(stream, payloadLength, ((long)keyLength * sizeof(ushort)) + sizeof(int));
-            char[] characters = new char[keyLength];
-            for (int j = 0; j < characters.Length; j++)
+            EnsureAvailable(stream, payloadLength, keyLength + sizeof(int));
+            byte[] keyBytes = reader.ReadBytes(keyLength);
+            string key;
+            try
             {
-                if (j % 65536 == 0)
+                key = CacheKey.Decode(keyBytes);
+                if (CacheKey.Validate(key) != keyLength)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
+                    throw new CacheSnapshotException(
+                        "The snapshot key length does not match its UTF-8 payload.");
                 }
-
-                characters[j] = (char)reader.ReadUInt16();
             }
-
-            string key = new(characters);
-            if (!CacheKey.IsWellFormedUnicode(key))
+            catch (DecoderFallbackException exception)
             {
                 throw new CacheSnapshotException(
-                    "The snapshot key is not well-formed Unicode text.");
+                    "The snapshot key is not well-formed UTF-8.", exception);
+            }
+            catch (ArgumentException exception)
+            {
+                throw new CacheSnapshotException(
+                    "The snapshot key violates the cache key contract.", exception);
             }
 
-            long keySize = Encoding.UTF8.GetByteCount(key);
+            long keySize = keyLength;
             int valueLength = reader.ReadInt32();
             if (valueLength < 0 || keySize > capacity - accounted ||
                 valueLength > capacity - accounted - keySize)

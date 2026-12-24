@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace Waymark.Cache;
 
 /// <summary>
@@ -12,6 +10,11 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
     /// The payload-byte capacity used by constructors without an explicit limit.
     /// </summary>
     public const long DefaultCapacityBytes = 64 * 1024 * 1024;
+
+    /// <summary>
+    /// The maximum key length in UTF-8 bytes.
+    /// </summary>
+    public const int MaxKeyLengthBytes = 1024;
 
     private readonly object operationLock = new();
     private readonly Dictionary<string, CacheEntry> values =
@@ -129,10 +132,10 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CacheKey.Validate(key);
+        int keyLengthBytes = CacheKey.Validate(key);
         ArgumentNullException.ThrowIfNull(value);
 
-        return PutCore(key, value, null, cancellationToken);
+        return PutCore(key, keyLengthBytes, value, null, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -143,7 +146,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        CacheKey.Validate(key);
+        int keyLengthBytes = CacheKey.Validate(key);
         ArgumentNullException.ThrowIfNull(value);
 
         if (ttl <= TimeSpan.Zero)
@@ -154,7 +157,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
                 "The time-to-live must be greater than zero.");
         }
 
-        return PutCore(key, value, ttl, cancellationToken);
+        return PutCore(key, keyLengthBytes, value, ttl, cancellationToken);
     }
 
     /// <inheritdoc />
@@ -233,7 +236,7 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
             decimal? deadline = entry.RemainingTtlTicks is long ttl
                 ? now + (ttl - elapsedTicks)
                 : null;
-            long size = Encoding.UTF8.GetByteCount(entry.Key) + (long)entry.Value.Length;
+            long size = CacheKey.Validate(entry.Key) + (long)entry.Value.Length;
             CacheEntry restored = new(entry.Key, entry.Value, deadline, size);
             cache.values.Add(entry.Key, restored);
             cache.leastRecentlyUsed.AddLast(restored.RecencyNode);
@@ -252,11 +255,12 @@ public sealed class InMemoryKeyValueCache : IKeyValueCache
 
     private Task PutCore(
         string key,
+        int keyLengthBytes,
         byte[] value,
         TimeSpan? ttl,
         CancellationToken cancellationToken)
     {
-        long entrySizeBytes = Encoding.UTF8.GetByteCount(key) + (long)value.LongLength;
+        long entrySizeBytes = keyLengthBytes + (long)value.LongLength;
         if (entrySizeBytes > CapacityBytes)
         {
             throw new CacheEntryTooLargeException(entrySizeBytes, CapacityBytes);

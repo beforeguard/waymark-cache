@@ -12,7 +12,7 @@ reproducible failures, and learning each systems concept in small reviewable ste
 ## Prerequisites
 
 - .NET SDK 10.0.301 or a later patch release
-- Docker Engine or Docker Desktop
+- Docker Engine or Docker Desktop (optional; only needed for container validation)
 
 ## Build and test
 
@@ -31,9 +31,20 @@ docker compose run --rm test
 ## Chapters 1-3: in-memory cache with TTL and bounded LRU
 
 `IKeyValueCache` is the API boundary for a single-node, process-local cache. It
-stores non-null byte arrays under non-null, non-empty string keys. Keys must
-contain well-formed Unicode text: unpaired UTF-16 surrogates are rejected, while
-valid surrogate pairs remain supported. The string comparison is ordinal.
+stores non-null byte arrays under non-null string keys. A key must contain at
+least one non-whitespace character, contain well-formed Unicode, and encode to at
+most `InMemoryKeyValueCache.MaxKeyLengthBytes` (1,024) UTF-8 bytes. Control,
+format, line-separator, and paragraph-separator characters are rejected,
+including NUL, ASCII controls, bidi controls, and zero-width format characters.
+Ordinary spaces may occur inside otherwise non-blank keys, and valid surrogate
+pairs remain supported.
+
+The string comparison is ordinal: it is case-sensitive and does not normalize
+Unicode. `Key` and `key` are distinct, as are composed `é` and decomposed
+`e\u0301`; callers must normalize externally if they want canonical-equivalent
+forms to address the same entry. Capacity accounting and snapshot/network
+boundaries use UTF-8 bytes, while .NET's internal UTF-16 representation remains
+an implementation detail.
 
 - `GetAsync` returns a `CacheLookupResult`. A missing entry has `Found == false`
   and `Value == null`; a found value is never null.
@@ -138,14 +149,14 @@ samples can also make recovered entries expire early.
 Version 1 uses little-endian numeric fields: eight-byte magic `WAYCACHE`, an
 Int32 version, Int64 capacity and UTC ticks, and Int32 entry count. Entries
 follow an Int32 flags field (zero in version 1). Entries in LRU-to-MRU order
-contain an Int32 key length in UTF-16 code units, the
-little-endian code units, an Int32 value length and value bytes, and Int64 TTL
-ticks (`-1` means no expiration). A SHA-256 digest follows and covers all
-preceding bytes. UTF-16 code units preserve every accepted well-formed Unicode
-key, and loading rejects malformed surrogate sequences; capacity accounting still
-uses UTF-8 byte counts. The digest detects accidental corruption, not malicious
-tampering. Snapshot files are not encrypted or authenticated and should be stored
-in a trusted, access-controlled location.
+contain an Int32 UTF-8 key byte length, the strict UTF-8 bytes, an Int32 value
+length and value bytes, and Int64 TTL ticks (`-1` means no expiration). A SHA-256
+digest follows and covers all preceding bytes. Loading rejects malformed UTF-8
+and every key that violates the public cache-key contract. Keys use the same
+UTF-8 representation for capacity accounting and future networking. The digest
+detects accidental corruption, not malicious tampering. Snapshot files are not
+encrypted or authenticated and should be stored in a trusted, access-controlled
+location.
 
 Saving writes a unique temporary file in the destination directory, flushes file
 data, and replaces the target. Failure or cancellation before replacement leaves
