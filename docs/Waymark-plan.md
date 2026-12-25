@@ -130,7 +130,7 @@ failure/cancellation atomicity, and concurrent capacity pressure.
 
 Periodic expiration, other eviction policies, and persistence remain out of scope.
 
-Status: **Implemented**; final chapter review remains to be recorded.
+Status: **Completed** in the bounded-capacity implementation chapter.
 
 ### Chapter 4: persistence and recovery - current
 
@@ -151,9 +151,14 @@ snapshots, and the future network protocol. The project has no released
 compatibility commitment, so the development snapshot version may change
 directly when its contract changes; invalid-key snapshots are rejected.
 
-Status: **Current**; snapshot implementation is the first persistence slice.
+Recovery applies a configurable 128 MiB default file-size limit before hashing or
+parsing a snapshot. This bounds physical input and upfront recovery work
+independently of the snapshot's logical cache capacity; restoring a valid cache
+still requires memory proportional to its payload.
 
-### Chapter 5: networking and protocol
+Status: **Completed** in the snapshot persistence and recovery chapter.
+
+### Chapter 5: networking and protocol - current
 
 Add a bounded client/server protocol over a chosen transport. Define framing,
 message correlation, request size limits, timeouts, cancellation, malformed input,

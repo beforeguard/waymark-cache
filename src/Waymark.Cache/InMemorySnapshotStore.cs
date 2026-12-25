@@ -10,6 +10,11 @@ namespace Waymark.Cache;
 /// </summary>
 public sealed class InMemorySnapshotStore : IDisposable
 {
+    /// <summary>
+    /// The default maximum snapshot file size accepted during recovery.
+    /// </summary>
+    public const long DefaultMaxSnapshotBytes = 128 * 1024 * 1024;
+
     private const int Version = 1;
     private const int DigestLength = 32;
     private const int MinimumEntryLength = 17;
@@ -88,12 +93,33 @@ public sealed class InMemorySnapshotStore : IDisposable
         string path,
         long capacityBytes = InMemoryKeyValueCache.DefaultCapacityBytes,
         TimeProvider? timeProvider = null,
+        CancellationToken cancellationToken = default) =>
+        await LoadAsync(
+            path,
+            new SnapshotLoadOptions
+            {
+                DefaultCapacityBytes = capacityBytes,
+                TimeProvider = timeProvider,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Loads a snapshot subject to the supplied recovery limits, or creates an
+    /// empty cache when the file is absent.
+    /// </summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static",
+        Justification = "Load and save are provided by the same snapshot store API.")]
+    public async Task<InMemoryKeyValueCache> LoadAsync(
+        string path,
+        SnapshotLoadOptions options,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentException.ThrowIfNullOrEmpty(path);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacityBytes);
-        TimeProvider clock = timeProvider ?? TimeProvider.System;
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.DefaultCapacityBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSnapshotBytes);
+        TimeProvider clock = options.TimeProvider ?? TimeProvider.System;
 
         FileStream stream;
         try
@@ -105,16 +131,21 @@ public sealed class InMemorySnapshotStore : IDisposable
         catch (FileNotFoundException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return new InMemoryKeyValueCache(capacityBytes, clock);
+            return new InMemoryKeyValueCache(options.DefaultCapacityBytes, clock);
         }
         catch (DirectoryNotFoundException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return new InMemoryKeyValueCache(capacityBytes, clock);
+            return new InMemoryKeyValueCache(options.DefaultCapacityBytes, clock);
         }
 
         await using (stream.ConfigureAwait(false))
         {
+            if (stream.Length > options.MaxSnapshotBytes)
+            {
+                throw new CacheSnapshotException(stream.Length, options.MaxSnapshotBytes);
+            }
+
             long payloadLength = stream.Length - DigestLength;
             if (payloadLength < Magic.Length + (3 * sizeof(int)) + (2 * sizeof(long)))
             {

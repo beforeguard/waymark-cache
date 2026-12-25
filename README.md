@@ -135,6 +135,14 @@ the supplied capacity (64 MiB by default). Invalid, truncated, corrupted, or
 unsupported snapshots throw `CacheSnapshotException`; ordinary I/O failures are
 not treated as an empty cache.
 
+Recovery limits snapshot files to
+`InMemorySnapshotStore.DefaultMaxSnapshotBytes` (128 MiB) by default. A
+`SnapshotLoadOptions` overload allows callers to choose a different positive
+limit. The file-size limit is checked before digest calculation or entry
+allocation; it bounds physical input and parsing work independently of the
+snapshot's logical `CapacityBytes` accounting. Recovery into a cache still uses
+memory proportional to the restored logical payload.
+
 Capture holds the cache lock while traversing entries and skips expired entries
 without changing the live cache. Values written after capture are not present in
 the snapshot.
