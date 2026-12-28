@@ -10,6 +10,16 @@ namespace Waymark.Cache;
 /// </summary>
 public sealed class InMemorySnapshotStore : IDisposable
 {
+    /// <summary>
+    /// The default maximum snapshot file size used when saving or recovering.
+    /// </summary>
+    public const long DefaultMaxSnapshotBytes = 128 * 1024 * 1024;
+
+    /// <summary>
+    /// The default maximum cache capacity recorded in a recovered snapshot.
+    /// </summary>
+    public const long DefaultMaxRestoredCapacityBytes = 128 * 1024 * 1024;
+
     private const int Version = 1;
     private const int DigestLength = 32;
     private const int MinimumEntryLength = 17;
@@ -23,11 +33,29 @@ public sealed class InMemorySnapshotStore : IDisposable
     public async Task SaveAsync(
         InMemoryKeyValueCache cache,
         string path,
+        CancellationToken cancellationToken = default) =>
+        await SaveAsync(
+            cache,
+            path,
+            new SnapshotSaveOptions(),
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Saves a point-in-time view subject to the supplied snapshot limits.
+    /// Cancellation before publication leaves the previous snapshot unchanged.
+    /// </summary>
+    public async Task SaveAsync(
+        InMemoryKeyValueCache cache,
+        string path,
+        SnapshotSaveOptions options,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(cache);
         ArgumentException.ThrowIfNullOrEmpty(path);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSnapshotBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRestoredCapacityBytes);
         string fullPath = Path.GetFullPath(path);
         string directory = Path.GetDirectoryName(fullPath)
             ?? throw new ArgumentException("The snapshot path must have a directory.", nameof(path));
@@ -36,6 +64,11 @@ public sealed class InMemorySnapshotStore : IDisposable
         try
         {
             InMemoryKeyValueCache.SnapshotState snapshot = cache.CaptureSnapshot(cancellationToken);
+            long snapshotSize = GetSnapshotSize(
+                snapshot,
+                options.MaxSnapshotBytes,
+                options.MaxRestoredCapacityBytes,
+                cancellationToken);
             string temporaryPath = Path.Combine(directory, $".waymark-{Guid.NewGuid():N}.tmp");
             bool temporaryCreated = false;
             try
@@ -52,6 +85,12 @@ public sealed class InMemorySnapshotStore : IDisposable
                     }
 
                     long payloadLength = stream.Position;
+                    if (payloadLength + DigestLength != snapshotSize)
+                    {
+                        throw new InvalidOperationException(
+                            "The snapshot size changed after capture.");
+                    }
+
                     stream.Position = 0;
                     byte[] digest = await ComputeDigestAsync(
                         stream, payloadLength, cancellationToken).ConfigureAwait(false);
@@ -88,12 +127,34 @@ public sealed class InMemorySnapshotStore : IDisposable
         string path,
         long capacityBytes = InMemoryKeyValueCache.DefaultCapacityBytes,
         TimeProvider? timeProvider = null,
+        CancellationToken cancellationToken = default) =>
+        await LoadAsync(
+            path,
+            new SnapshotLoadOptions
+            {
+                DefaultCapacityBytes = capacityBytes,
+                TimeProvider = timeProvider,
+            },
+            cancellationToken).ConfigureAwait(false);
+
+    /// <summary>
+    /// Loads a snapshot subject to the supplied recovery limits, or creates an
+    /// empty cache when the file is absent.
+    /// </summary>
+    [SuppressMessage("Performance", "CA1822:Mark members as static",
+        Justification = "Load and save are provided by the same snapshot store API.")]
+    public async Task<InMemoryKeyValueCache> LoadAsync(
+        string path,
+        SnapshotLoadOptions options,
         CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentException.ThrowIfNullOrEmpty(path);
-        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacityBytes);
-        TimeProvider clock = timeProvider ?? TimeProvider.System;
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.DefaultCapacityBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxSnapshotBytes);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.MaxRestoredCapacityBytes);
+        TimeProvider clock = options.TimeProvider ?? TimeProvider.System;
 
         FileStream stream;
         try
@@ -105,16 +166,21 @@ public sealed class InMemorySnapshotStore : IDisposable
         catch (FileNotFoundException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return new InMemoryKeyValueCache(capacityBytes, clock);
+            return new InMemoryKeyValueCache(options.DefaultCapacityBytes, clock);
         }
         catch (DirectoryNotFoundException)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            return new InMemoryKeyValueCache(capacityBytes, clock);
+            return new InMemoryKeyValueCache(options.DefaultCapacityBytes, clock);
         }
 
         await using (stream.ConfigureAwait(false))
         {
+            if (stream.Length > options.MaxSnapshotBytes)
+            {
+                throw new CacheSnapshotException(stream.Length, options.MaxSnapshotBytes);
+            }
+
             long payloadLength = stream.Length - DigestLength;
             if (payloadLength < Magic.Length + (3 * sizeof(int)) + (2 * sizeof(long)))
             {
@@ -142,7 +208,11 @@ public sealed class InMemorySnapshotStore : IDisposable
             InMemoryKeyValueCache.SnapshotState snapshot;
             try
             {
-                snapshot = ReadSnapshot(stream, payloadLength, cancellationToken);
+                snapshot = ReadSnapshot(
+                    stream,
+                    payloadLength,
+                    options.MaxRestoredCapacityBytes,
+                    cancellationToken);
             }
             catch (EndOfStreamException exception)
             {
@@ -189,6 +259,7 @@ public sealed class InMemorySnapshotStore : IDisposable
     private static InMemoryKeyValueCache.SnapshotState ReadSnapshot(
         Stream stream,
         long payloadLength,
+        long maxRestoredCapacityBytes,
         CancellationToken cancellationToken)
     {
         using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
@@ -215,6 +286,12 @@ public sealed class InMemorySnapshotStore : IDisposable
             count > (payloadLength - stream.Position) / MinimumEntryLength)
         {
             throw new CacheSnapshotException("The snapshot header is invalid.");
+        }
+
+        if (capacity > maxRestoredCapacityBytes)
+        {
+            throw CacheSnapshotException.ForRestoredCapacity(
+                capacity, maxRestoredCapacityBytes);
         }
 
         List<InMemoryKeyValueCache.SnapshotEntry> entries = [];
@@ -292,6 +369,48 @@ public sealed class InMemorySnapshotStore : IDisposable
 
         return new InMemoryKeyValueCache.SnapshotState(
             capacity, new DateTimeOffset(capturedTicks, TimeSpan.Zero), entries);
+    }
+
+    private static long GetSnapshotSize(
+        InMemoryKeyValueCache.SnapshotState snapshot,
+        long maxSnapshotBytes,
+        long maxRestoredCapacityBytes,
+        CancellationToken cancellationToken)
+    {
+        if (snapshot.CapacityBytes > maxRestoredCapacityBytes)
+        {
+            throw CacheSnapshotException.ForRestoredCapacity(
+                snapshot.CapacityBytes, maxRestoredCapacityBytes);
+        }
+
+        long size = Magic.Length +
+            sizeof(int) +
+            (2 * sizeof(long)) +
+            (2 * sizeof(int)) +
+            DigestLength;
+        foreach (InMemoryKeyValueCache.SnapshotEntry entry in snapshot.Entries)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            long entrySize =
+                sizeof(int) +
+                CacheKey.Validate(entry.Key) +
+                sizeof(int) +
+                entry.Value.Length +
+                sizeof(long);
+            if (entrySize > maxSnapshotBytes - size)
+            {
+                throw new CacheSnapshotException(size + entrySize, maxSnapshotBytes);
+            }
+
+            size += entrySize;
+        }
+
+        if (size > maxSnapshotBytes)
+        {
+            throw new CacheSnapshotException(size, maxSnapshotBytes);
+        }
+
+        return size;
     }
 
     private static void EnsureAvailable(Stream stream, long payloadLength, long length)

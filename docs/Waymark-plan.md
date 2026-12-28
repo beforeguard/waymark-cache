@@ -130,7 +130,7 @@ failure/cancellation atomicity, and concurrent capacity pressure.
 
 Periodic expiration, other eviction policies, and persistence remain out of scope.
 
-Status: **Implemented**; final chapter review remains to be recorded.
+Status: **Completed** in the bounded-capacity implementation chapter.
 
 ### Chapter 4: persistence and recovery - current
 
@@ -145,15 +145,27 @@ target; rename atomicity depends on the filesystem, and directory metadata is no
 explicitly flushed. Snapshots contain point-in-time state only, and writes after
 capture are not durable until another snapshot. Compare this with an append-only
 journal or hybrid design before adding replay, compaction, or stronger durability.
+Save and load share a 128 MiB physical-size policy by default, with compatible
+options-based overloads for callers that need another positive limit. Save
+calculates the complete size before opening a temporary file, and limit failure
+preserves the cache and any previously published snapshot.
 
 UTF-8 is the common external representation for key limits, capacity accounting,
 snapshots, and the future network protocol. The project has no released
 compatibility commitment, so the development snapshot version may change
 directly when its contract changes; invalid-key snapshots are rejected.
 
-Status: **Current**; snapshot implementation is the first persistence slice.
+Recovery applies a configurable 128 MiB default file-size limit before hashing or
+parsing a snapshot. A separate, also configurable 128 MiB limit on recorded cache
+capacity is checked from the header before entries are parsed or a cache is
+restored. Save applies both corresponding limits before publication. These
+policies bound physical input and restored logical scale independently while
+preserving the format's existing capacity and per-entry validation. Restoring a
+valid cache still requires memory proportional to its payload.
 
-### Chapter 5: networking and protocol
+Status: **Completed** in the snapshot persistence and recovery chapter.
+
+### Chapter 5: networking and protocol - current
 
 Add a bounded client/server protocol over a chosen transport. Define framing,
 message correlation, request size limits, timeouts, cancellation, malformed input,

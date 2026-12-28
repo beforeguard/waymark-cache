@@ -184,6 +184,169 @@ public sealed class InMemorySnapshotStoreTests : IDisposable
     }
 
     [Fact]
+    public async Task RecoveryAcceptsSnapshotAtExactSizeLimit()
+    {
+        await store.SaveAsync(new InMemoryKeyValueCache(), SnapshotPath);
+        long snapshotSize = new FileInfo(SnapshotPath).Length;
+
+        var restored = await store.LoadAsync(
+            SnapshotPath,
+            new SnapshotLoadOptions { MaxSnapshotBytes = snapshotSize });
+
+        Assert.Equal(0, restored.AccountedBytes);
+    }
+
+    [Fact]
+    public async Task SaveAcceptsSnapshotAtExactSizeLimit()
+    {
+        var cache = new InMemoryKeyValueCache();
+        await store.SaveAsync(cache, SnapshotPath);
+        long snapshotSize = new FileInfo(SnapshotPath).Length;
+
+        await store.SaveAsync(
+            cache,
+            SnapshotPath,
+            new SnapshotSaveOptions { MaxSnapshotBytes = snapshotSize });
+
+        Assert.Equal(snapshotSize, new FileInfo(SnapshotPath).Length);
+    }
+
+    [Fact]
+    public async Task OversizedSavePreservesCacheAndPreviousSnapshot()
+    {
+        var original = new InMemoryKeyValueCache();
+        await original.PutAsync("key", [1]);
+        await store.SaveAsync(original, SnapshotPath);
+        byte[] previous = await File.ReadAllBytesAsync(SnapshotPath);
+        var replacement = new InMemoryKeyValueCache();
+        await replacement.PutAsync("key", [2]);
+
+        CacheSnapshotException exception =
+            await Assert.ThrowsAsync<CacheSnapshotException>(
+                () => store.SaveAsync(
+                    replacement,
+                    SnapshotPath,
+                    new SnapshotSaveOptions { MaxSnapshotBytes = previous.LongLength - 1 }));
+
+        Assert.Equal(previous.LongLength, exception.SnapshotSizeBytes);
+        Assert.Equal(previous.LongLength - 1, exception.MaxSnapshotBytes);
+        Assert.Equal(previous, await File.ReadAllBytesAsync(SnapshotPath));
+        Assert.Equal([2], (await replacement.GetAsync("key")).Value);
+        Assert.Single(Directory.GetFiles(directory));
+    }
+
+    [Fact]
+    public async Task SaveRejectsCacheWhoseCapacityExceedsRecoveryLimit()
+    {
+        var cache = new InMemoryKeyValueCache(
+            InMemorySnapshotStore.DefaultMaxRestoredCapacityBytes + 1);
+
+        CacheSnapshotException exception =
+            await Assert.ThrowsAsync<CacheSnapshotException>(
+                () => store.SaveAsync(cache, SnapshotPath));
+
+        Assert.Equal(cache.CapacityBytes, exception.SnapshotCapacityBytes);
+        Assert.Equal(
+            InMemorySnapshotStore.DefaultMaxRestoredCapacityBytes,
+            exception.MaxRestoredCapacityBytes);
+        Assert.False(File.Exists(SnapshotPath));
+    }
+
+    [Fact]
+    public async Task RecoveryRejectsSnapshotAboveSizeLimit()
+    {
+        await store.SaveAsync(new InMemoryKeyValueCache(), SnapshotPath);
+        long snapshotSize = new FileInfo(SnapshotPath).Length;
+
+        CacheSnapshotException exception =
+            await Assert.ThrowsAsync<CacheSnapshotException>(
+                () => store.LoadAsync(
+                    SnapshotPath,
+                    new SnapshotLoadOptions { MaxSnapshotBytes = snapshotSize - 1 }));
+
+        Assert.Equal(snapshotSize, exception.SnapshotSizeBytes);
+        Assert.Equal(snapshotSize - 1, exception.MaxSnapshotBytes);
+    }
+
+    [Fact]
+    public async Task RecoveryRejectsSnapshotAboveRestoredCapacityLimit()
+    {
+        var cache = new InMemoryKeyValueCache(10);
+        await store.SaveAsync(cache, SnapshotPath);
+
+        CacheSnapshotException exception =
+            await Assert.ThrowsAsync<CacheSnapshotException>(
+                () => store.LoadAsync(
+                    SnapshotPath,
+                    new SnapshotLoadOptions { MaxRestoredCapacityBytes = 9 }));
+
+        Assert.Equal(10, exception.SnapshotCapacityBytes);
+        Assert.Equal(9, exception.MaxRestoredCapacityBytes);
+
+        var restored = await store.LoadAsync(
+            SnapshotPath,
+            new SnapshotLoadOptions { MaxRestoredCapacityBytes = 10 });
+        Assert.Equal(10, restored.CapacityBytes);
+    }
+
+    [Fact]
+    public async Task RecoveryValidatesOptionsBeforeOpeningSnapshot()
+    {
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => store.LoadAsync(
+                SnapshotPath,
+                new SnapshotLoadOptions { MaxSnapshotBytes = 0 }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => store.LoadAsync(
+                SnapshotPath,
+                new SnapshotLoadOptions { DefaultCapacityBytes = 0 }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => store.LoadAsync(
+                SnapshotPath,
+                new SnapshotLoadOptions { MaxRestoredCapacityBytes = 0 }));
+        await Assert.ThrowsAsync<ArgumentNullException>(
+            () => store.LoadAsync(SnapshotPath, options: null!));
+    }
+
+    [Fact]
+    public async Task SaveValidatesOptionsBeforeWritingSnapshot()
+    {
+        var cache = new InMemoryKeyValueCache();
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => store.SaveAsync(
+                cache,
+                SnapshotPath,
+                new SnapshotSaveOptions { MaxSnapshotBytes = 0 }));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => store.SaveAsync(
+                cache,
+                SnapshotPath,
+                new SnapshotSaveOptions { MaxRestoredCapacityBytes = 0 }));
+        await Assert.ThrowsAsync<ArgumentNullException>(
+            () => store.SaveAsync(cache, SnapshotPath, options: null!));
+        Assert.False(File.Exists(SnapshotPath));
+    }
+
+    [Fact]
+    public async Task MissingSnapshotUsesOptionsAndDefaultLimit()
+    {
+        var cache = await store.LoadAsync(
+            SnapshotPath,
+            new SnapshotLoadOptions
+            {
+                DefaultCapacityBytes = 123,
+                MaxRestoredCapacityBytes = 122,
+            });
+
+        Assert.Equal(123, cache.CapacityBytes);
+        Assert.Equal(128 * 1024 * 1024, InMemorySnapshotStore.DefaultMaxSnapshotBytes);
+        Assert.Equal(
+            128 * 1024 * 1024,
+            InMemorySnapshotStore.DefaultMaxRestoredCapacityBytes);
+    }
+
+    [Fact]
     public async Task CancellationBeforeSavePreservesPreviousSnapshot()
     {
         var cache = new InMemoryKeyValueCache();
