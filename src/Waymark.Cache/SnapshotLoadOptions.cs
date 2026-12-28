@@ -18,6 +18,12 @@ public sealed class SnapshotLoadOptions
         InMemorySnapshotStore.DefaultMaxSnapshotBytes;
 
     /// <summary>
+    /// Gets or initializes the maximum cache capacity a snapshot may record.
+    /// </summary>
+    public long MaxRestoredCapacityBytes { get; init; } =
+        InMemorySnapshotStore.DefaultMaxRestoredCapacityBytes;
+
+    /// <summary>
     /// Gets or initializes the wall and monotonic clock used during recovery.
     /// </summary>
     public TimeProvider? TimeProvider { get; init; }
